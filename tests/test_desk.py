@@ -57,7 +57,7 @@ class TestEntries(Base):
     def test_happy_path_both_enter(self):
         ev = event(self.c); entries.process_event(self.c, clients(), ev); d = decisions(self.c, ev)
         self.assertEqual(d["baseline"]["verdict"], "ENTER"); self.assertEqual(d["grok"]["verdict"], "ENTER")
-        x = entries.exposure(self.c, "baseline"); self.assertEqual(x["open_positions"], 1); self.assertLess(x["cash"], 320 - 50)
+        x = entries.exposure(self.c, "baseline"); self.assertEqual(x["open_positions"], 1); self.assertLess(x["cash"], 3000 - 500)
     def test_malformed_model_output_skips_grok_only(self):
         ev = event(self.c); entries.process_event(self.c, clients(grok=FakeGrok(text="I think APPROVE")), ev); d = decisions(self.c, ev)
         self.assertEqual(d["baseline"]["verdict"], "ENTER"); self.assertEqual(d["grok"]["verdict"], "SKIP"); self.assertIn("grok_invalid", d["grok"]["reason"])
@@ -102,7 +102,7 @@ class TestEntries(Base):
         for i in range(7):
             entries.process_event(self.c, clients(), event(self.c, mint=mint(i)))
         x = entries.exposure(self.c, "baseline")
-        self.assertEqual(x["open_positions"], 5); self.assertLessEqual(x["committed_usd"], 250)
+        self.assertEqual(x["open_positions"], 5); self.assertLessEqual(x["committed_usd"], 2500)
     def test_concurrent_entries(self):
         evs = [event(self.c, mint=mint(100 + i)) for i in range(10)]
         def worker(e):
@@ -110,11 +110,11 @@ class TestEntries(Base):
         ths = [threading.Thread(target=worker, args=(e,)) for e in evs]; [t.start() for t in ths]; [t.join() for t in ths]
         for s in config.STRATEGIES:
             x = entries.exposure(self.c, s)
-            self.assertLessEqual(x["open_positions"], 5); self.assertLessEqual(x["committed_usd"], 250 + 1e-9)
+            self.assertLessEqual(x["open_positions"], 5); self.assertLessEqual(x["committed_usd"], 2500 + 1e-9)
             self.assertEqual(x["reserved_n"], 0)
             n_fill = self.c.execute("SELECT COUNT(*) FROM orders WHERE strategy=? AND state='FILLED'", (s,)).fetchone()[0]
             self.assertEqual(n_fill, x["open_positions"])
-            self.assertAlmostEqual(x["cash"], 320 + self.c.execute("SELECT SUM(delta) FROM cash_ledger WHERE strategy=?", (s,)).fetchone()[0])
+            self.assertAlmostEqual(x["cash"], 3000 + self.c.execute("SELECT SUM(delta) FROM cash_ledger WHERE strategy=?", (s,)).fetchone()[0])
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 20)
     def test_entry_pause_blocks_entries_not_exits(self):
         e1 = event(self.c); entries.process_event(self.c, clients(), e1)
@@ -141,7 +141,7 @@ class TestEntries(Base):
         reconcile.run(self.c, startup=True)
         self.assertEqual(entries.exposure(self.c, "baseline")["reserved_n"], 0)
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM positions").fetchone()[0], 0)
-        self.assertAlmostEqual(db.cash(self.c, "baseline"), 320)
+        self.assertAlmostEqual(db.cash(self.c, "baseline"), 3000)
     def test_leader_exited_before_fill(self):
         ev = event(self.c)
         cl = clients(); cl.sleep = lambda s: event(self.c, side="SELL", age=1, qty=ev["token_qty"])
@@ -181,7 +181,7 @@ class TestRestart(Base):
         cl.sleep = lambda s: reconcile.run(db.connect(config.DB_PATH), startup=True)
         entries.process_event(self.c, cl, ev)
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM positions").fetchone()[0], 0)
-        self.assertAlmostEqual(db.cash(self.c, "baseline"), 320)
+        self.assertAlmostEqual(db.cash(self.c, "baseline"), 3000)
     def test_open_positions_survive_restart_and_exit(self):
         entries.process_event(self.c, clients(), event(self.c))
         c2 = db.connect(config.DB_PATH); reconcile.run(c2, startup=True)
@@ -437,7 +437,7 @@ class TestAccountingT1u(Base):
         entries.process_event(self.c, clients(), event(self.c))
         f = self.c.execute("SELECT * FROM fills").fetchone()
         nf = config.RULES["costs"]["network_fee_lamports"] / 1e9 * 150
-        self.assertAlmostEqual(db.cash(self.c, "baseline"), 320 - 50 - nf, places=9)
+        self.assertAlmostEqual(db.cash(self.c, "baseline"), 3000 - 500 - nf, places=9)
         self.assertAlmostEqual(f["price_usd"], f["gross_usd"] / f["qty"]); self.assertTrue(f["price_semantics"].startswith("SWAP_GROSS"))
         m = evaluation.metrics(self.c, "baseline"); self.assertIn("adverse_embedded_usd", m["costs"]); self.assertNotIn("adverse_usd", m["costs"])
     def test_exit_fills_at_quote_not_threshold(self):
@@ -828,12 +828,12 @@ class TestT4uUpgrades(unittest.TestCase):
         select(self.c)
         entries.process_event(self.c, clients(), event(self.c))
         exits.tick(self.c, FakeJup(price=0.0003))   # close position at loss
-        self.assertLess(db.cash(self.c, "baseline"), 320.0)
+        self.assertLess(db.cash(self.c, "baseline"), 3000.0)
         counts = db.archive_strategy_history(self.c, ("baseline", "grok"), note="test_archive")
         self.assertGreaterEqual(counts["positions"], 1)
         self.assertGreaterEqual(counts["cash_ledger"], 2)
-        self.assertAlmostEqual(db.cash(self.c, "baseline"), 320.0, places=6)
-        self.assertAlmostEqual(db.cash(self.c, "grok"), 320.0, places=6)
+        self.assertAlmostEqual(db.cash(self.c, "baseline"), 3000.0, places=6)
+        self.assertAlmostEqual(db.cash(self.c, "grok"), 3000.0, places=6)
         # Rows still preserved in SQLite
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM positions WHERE archived=1").fetchone()[0], 1)
 
@@ -875,8 +875,8 @@ class TestT4uUpgrades(unittest.TestCase):
             self.assertEqual(decs["test"]["verdict"], "ENTER")
             exits.tick(self.c, FakeJup(price=0.0003))
         # MAIN cash untouched!
-        self.assertAlmostEqual(db.cash(self.c, "baseline"), 320.0)
-        self.assertAlmostEqual(db.cash(self.c, "grok"), 320.0)
+        self.assertAlmostEqual(db.cash(self.c, "baseline"), 3000.0)
+        self.assertAlmostEqual(db.cash(self.c, "grok"), 3000.0)
         # TEST lane now stopped after 3 closed trades
         tl = leaders.test_lane_status(self.c)
         self.assertFalse(tl["active"])

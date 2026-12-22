@@ -1,7 +1,7 @@
 # Copyfomo Trading Desk (PAPER ONLY)
 
 A paper copy-trading desk for Solana with two strategies, `baseline` (rules only) and `grok`
-(rules + Grok token review). Each starts with $320. Real-money execution is not implemented (LIVE_EXECUTION_UNVERIFIED).
+(rules + Grok token review). Each starts with $3,000. Real-money execution is not implemented (LIVE_EXECUTION_UNVERIFIED).
 
 Run:   bash bin/start.sh | bin/stop.sh | bin/restart.sh   (supervisor restarts the daemon; touch data/STOP to halt)
 Dashboard: http://127.0.0.1:8797/   (POST /api/pause, /api/resume pause ENTRIES only; exits keep running)

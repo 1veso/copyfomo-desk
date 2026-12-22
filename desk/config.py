@@ -27,11 +27,11 @@ TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 RULES = {
     "strategy_name": "copyfomo-paper",
     "chain": "solana",
-    "paper_starting_cash_usd": 320.0,
-    "ticket_usd": 50.0,
+    "paper_starting_cash_usd": 3000.0,
+    "ticket_usd": 500.0,
     "max_positions": 5,
-    "max_aggregate_entry_capital_usd": 250.0,   # sum of tickets of open positions + active reservations
-    "max_per_token_exposure_usd": 50.0,
+    "max_aggregate_entry_capital_usd": 2500.0,   # sum of tickets of open positions + active reservations
+    "max_per_token_exposure_usd": 500.0,
     "max_pending_entry_orders": 2,
     "allow_additions": False,
     "cooldown": {"scope": "per_token", "seconds": 3600,
@@ -103,7 +103,7 @@ RULES = {
              "monthly_budget_usd": 5.0, "hard_spending_cap_usd": 5.0,
              "price_in_per_mtok": 3.0, "price_out_per_mtok": 15.0,
              "price_status": "PROVISIONAL", "probe_interval_s": 900},
-    "test_lane": {"enabled": True, "starting_cash_usd": 320.0, "max_wallets": 3,
+    "test_lane": {"enabled": True, "starting_cash_usd": 3000.0, "max_wallets": 3,
                   "stop_after_closed_trades": 3, "skip_leader_rules": True,
                   "keep_all_token_safety_checks": True,
                   "note": "Temporary isolated TEST lane; stops opening entries after 3 complete trades (buy to exit); never mixed into MAIN"},
