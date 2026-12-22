@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Copyfomo Desk verified backup restore script
+# Copyfomo Desk verified backup restore script (uses Python stdlib sqlite3 — no external CLI needed)
 # Usage: scripts/restore.sh <path/to/backup.db.gz> [target_db_path]
 if [ "$#" -lt 1 ]; then
   echo "Usage: $0 <backup.db.gz> [target_db_path]" >&2
@@ -23,7 +23,7 @@ echo "[restore] Decompressing $BACKUP_GZ..."
 gzip -dc "$BACKUP_GZ" > "$TMP_DB"
 
 echo "[restore] Verifying SQLite integrity..."
-CHK=$(sqlite3 "$TMP_DB" "PRAGMA integrity_check;")
+CHK=$(python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('PRAGMA integrity_check').fetchone()[0])" "$TMP_DB")
 if [ "$CHK" != "ok" ]; then
   echo "ERROR: Backup integrity check failed: $CHK" >&2
   exit 1
@@ -40,5 +40,5 @@ rm -f "${TARGET_DB}-wal" "${TARGET_DB}-shm"
 cp "$TMP_DB" "$TARGET_DB"
 chmod 600 "$TARGET_DB"
 
-CHK2=$(sqlite3 "$TARGET_DB" "PRAGMA integrity_check;")
+CHK2=$(python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('PRAGMA integrity_check').fetchone()[0])" "$TARGET_DB")
 echo "[restore] Restored $TARGET_DB (integrity_check=$CHK2)"
