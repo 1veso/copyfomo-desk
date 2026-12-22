@@ -24,7 +24,9 @@ def pending_exit(c, pid):
     return c.execute("SELECT 1 FROM orders WHERE position_id=? AND kind='EXIT' AND state IN ('SUBMITTED','UNKNOWN')", (pid,)).fetchone()
 
 def mirror_events(c, p):
-    entry_bt = c.execute("SELECT block_time FROM events WHERE id=?", (p["entry_event_id"],)).fetchone()["block_time"]
+    r_eb = c.execute("SELECT block_time FROM events WHERE id=?", (p["entry_event_id"],)).fetchone()
+    if not r_eb: return []
+    entry_bt = r_eb["block_time"]
     return c.execute("""SELECT * FROM events WHERE leader_wallet=? AND mint=? AND side='SELL' AND block_time>=?
         AND id NOT IN (SELECT event_id FROM exit_events_applied WHERE position_id=?) ORDER BY block_time, id""",
                      (p["leader_wallet"], p["mint"], entry_bt, p["id"])).fetchall()
@@ -140,3 +142,22 @@ def tick(c, jup, log=None):
             db.fault(c, "exits", f"position {p['id']}: {e}", "ERROR")
     db.set_health(c, "exits", "OK", f"tick acted={acted}")
     return acted
+
+
+def sell_all_open_positions(c, jup, reason="EMERGENCY_SELL_ALL", actor="dashboard_button"):
+    """Button 2 (confirmed): pause new entries and immediately exit all open positions across all ledgers."""
+    from . import live_gate
+    live_gate.emergency_stop_entries(c, actor=actor)
+    t = now()
+    rows = c.execute("SELECT * FROM positions WHERE state IN ('OPEN','UNSELLABLE') AND COALESCE(archived,0)=0 ORDER BY id").fetchall()
+    results = []
+    for p in rows:
+        p = dict(p)
+        if pending_exit(c, p["id"]):
+            results.append({"position_id": p["id"], "strategy": p["strategy"], "status": "PENDING_EXIT"})
+            continue
+        tag = f"{reason}:{int(t)}:{p['id']}"
+        st = execute_exit(c, jup, p, reason, p["remaining_qty"], [], tag)
+        results.append({"position_id": p["id"], "strategy": p["strategy"], "mint": p["mint"], "status": st})
+    db.fault(c, "emergency", f"SELL ALL executed by {actor}: {len(results)} positions processed", "WARN")
+    return {"ok": True, "mode": "PAUSED", "positions_processed": len(results), "results": results}

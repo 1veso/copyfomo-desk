@@ -1,0 +1,26 @@
+services:
+  copyfomo-desk:
+    build: .
+    container_name: copyfomo-desk
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Europe/Berlin
+      - CFD_PORT=8797
+      - CFD_DB=/app/data/desk.db
+    ports:
+      - "127.0.0.1:8797:8797"
+    volumes:
+      - copyfomo_data:/app/data
+      - copyfomo_logs:/app/logs
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8797/api/state"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  copyfomo_data:
+  copyfomo_logs:

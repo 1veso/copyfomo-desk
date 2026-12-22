@@ -4,7 +4,7 @@ token facts (Rugcheck) -> liquidity (Jupiter round trip) -> [grok strategy: Grok
 atomic reservation (BEGIN IMMEDIATE, limits re-checked incl. active reservations) ->
 simulated execution delay -> fresh executable quote checks -> fill (atomic) or fail."""
 import json, time
-from . import config, db, rugcheck, grok as grokmod
+from . import config, db, rugcheck, grok as grokmod, live_gate
 from .jupiter import buy_quote, sell_quote, QuoteError
 from .leaders import active_selection
 from .util import now, save_evidence
@@ -60,17 +60,26 @@ def exposure(c, strategy):
 def limit_reasons(c, strategy, mint):
     R = config.RULES; t = now(); x = exposure(c, strategy); out = []
     if c.execute("SELECT 1 FROM positions WHERE strategy=? AND mint=? AND state IN ('OPEN','UNSELLABLE') AND COALESCE(archived,0)=0", (strategy, mint)).fetchone():
-        out.append("already_held_no_additions")
+        out.append(f"already_held_no_additions(mint={mint[:8]})")
     if c.execute("SELECT 1 FROM reservations WHERE strategy=? AND mint=? AND state='ACTIVE' AND COALESCE(archived,0)=0", (strategy, mint)).fetchone():
-        out.append("entry_pending_same_token")
+        out.append(f"entry_pending_same_token(mint={mint[:8]})")
     last = c.execute("SELECT MAX(closed_at) t FROM positions WHERE strategy=? AND mint=? AND state='CLOSED' AND COALESCE(archived,0)=0", (strategy, mint)).fetchone()["t"]
-    if last and t - last < R["no_rebuy_after_exit_seconds"]: out.append("no_rebuy_24h")
+    if last and t - last < R["no_rebuy_after_exit_seconds"]:
+        rem = R["no_rebuy_after_exit_seconds"] - (t - last)
+        out.append(f"no_rebuy_24h(rem={rem:.0f}s<{R['no_rebuy_after_exit_seconds']}s)")
     lastopen = c.execute("SELECT MAX(opened_at) t FROM positions WHERE strategy=? AND mint=? AND COALESCE(archived,0)=0", (strategy, mint)).fetchone()["t"]
-    if lastopen and t - lastopen < R["cooldown"]["seconds"]: out.append("token_cooldown")
-    if x["open_positions"] + x["reserved_n"] >= R["max_positions"]: out.append("max_positions")
-    if x["committed_usd"] + R["ticket_usd"] > R["max_aggregate_entry_capital_usd"] + 1e-9: out.append("aggregate_ceiling")
-    if x["reserved_n"] >= R["max_pending_entry_orders"]: out.append("max_pending_orders")
-    if x["cash"] - x["reserved_usd"] < R["ticket_usd"] + 1: out.append("insufficient_paper_cash")
+    if lastopen and t - lastopen < R["cooldown"]["seconds"]:
+        rem = R["cooldown"]["seconds"] - (t - lastopen)
+        out.append(f"token_cooldown(rem={rem:.0f}s<{R['cooldown']['seconds']}s)")
+    if x["open_positions"] + x["reserved_n"] >= R["max_positions"]:
+        out.append(f"max_positions({x['open_positions']+x['reserved_n']}>={R['max_positions']})")
+    if x["committed_usd"] + R["ticket_usd"] > R["max_aggregate_entry_capital_usd"] + 1e-9:
+        out.append(f"aggregate_ceiling({x['committed_usd']+R['ticket_usd']:.2f}>{R['max_aggregate_entry_capital_usd']:.2f})")
+    if x["reserved_n"] >= R["max_pending_entry_orders"]:
+        out.append(f"max_pending_orders({x['reserved_n']}>={R['max_pending_entry_orders']})")
+    avail = x["cash"] - x["reserved_usd"]
+    if avail < R["ticket_usd"] + 1:
+        out.append(f"insufficient_paper_cash(avail={avail:.2f}<{R['ticket_usd']+1:.2f})")
     return out
 
 def shared_checks(c, cl, ev, cache):
@@ -96,9 +105,12 @@ def shared_checks(c, cl, ev, cache):
     liq = {"buy_impact_pct": bq["price_impact_pct"], "sell_impact_pct": sq["price_impact_pct"], "round_trip_loss_pct": rt_loss,
            "qty": bq["qty"], "price_usd": bq["price_usd"], "route": bq["route"], "quoted_at": bq["quoted_at"]}
     L = R["liquidity"]; rs = []
-    if bq["price_impact_pct"] > L["max_buy_price_impact_pct"]: rs.append("buy_impact")
-    if sq["price_impact_pct"] > L["max_sell_price_impact_pct"]: rs.append("sell_impact")
-    if rt_loss > L["max_round_trip_loss_pct"]: rs.append("round_trip_loss")
+    if bq["price_impact_pct"] > L["max_buy_price_impact_pct"]:
+        rs.append(f"buy_impact={bq['price_impact_pct']:.2f}%>{L['max_buy_price_impact_pct']}%")
+    if sq["price_impact_pct"] > L["max_sell_price_impact_pct"]:
+        rs.append(f"sell_impact={sq['price_impact_pct']:.2f}%>{L['max_sell_price_impact_pct']}%")
+    if rt_loss > L["max_round_trip_loss_pct"]:
+        rs.append(f"round_trip_loss={rt_loss:.2f}%>{L['max_round_trip_loss_pct']}%")
     ev_ids.append(_evidence(c, ev["id"], "jupiter", not rs, {"buy": bq, "sell": sq}, liq))
     if rs:
         cache["result"] = ("liquidity", "liquidity:" + ";".join(rs), ev_ids, facts, liq); return cache["result"]
@@ -136,7 +148,8 @@ def reserve(c, strategy, ev, pre_quote):
     """Atomic: re-check pause + limits, then insert reservation + SUBMITTED order."""
     R = config.RULES
     with db.tx(c):
-        if db.get_control(c, "entries_paused") == "1": return None, "entries_paused"
+        ok_m, m_why = live_gate.entries_allowed(c)
+        if not ok_m: return None, m_why
         if c.execute("SELECT 1 FROM reservations WHERE strategy=? AND event_id=?", (strategy, ev["id"])).fetchone():
             return None, "already_reserved_for_event"
         rs = limit_reasons(c, strategy, ev["mint"])
@@ -157,7 +170,7 @@ def fail_order(c, oid, rid, state, err):
 def execute_entry(c, cl, strategy, ev, facts, liq, rid, oid, timing=None):
     R = config.RULES; E = R["execution"]; C = R["costs"]; timing = timing if timing is not None else {}
     timing["delay_start"] = now(); cl.sleep(E["simulated_delay_s"]); timing["delay_end"] = now()
-    if db.get_control(c, "entries_paused") == "1":
+    if not live_gate.entries_allowed(c)[0]:
         fail_order(c, oid, rid, "FAILED", "paused_before_fill"); return "FAILED", "paused_before_fill"
     exited = c.execute("SELECT 1 FROM events WHERE leader_wallet=? AND mint=? AND side='SELL' AND block_time>=?",
                        (ev["leader_wallet"], ev["mint"], ev["block_time"])).fetchone()
@@ -170,8 +183,10 @@ def execute_entry(c, cl, strategy, ev, facts, liq, rid, oid, timing=None):
         if e.kind == "timeout":
             fail_order(c, oid, rid, "UNKNOWN", "quote_timeout_outcome_uncertain"); return "UNKNOWN", "quote_timeout"
         fail_order(c, oid, rid, "FAILED", "fill_route:" + e.kind); return "FAILED", "fill_route:" + e.kind
-    if now() - q["quoted_at"] > E["max_quote_age_s"]:
-        fail_order(c, oid, rid, "FAILED", "quote_stale"); return "FAILED", "quote_stale"
+    q_age = now() - q["quoted_at"]
+    if q_age > E["max_quote_age_s"]:
+        msg = f"quote_stale(age={q_age:.1f}s>{E['max_quote_age_s']}s)"
+        fail_order(c, oid, rid, "FAILED", msg); return "FAILED", msg
     sol = cl.jup.sol_usd(); net_fee = C["network_fee_lamports"] / 1e9 * sol
     m = entry_fill_math(R["ticket_usd"], C["copyfomo_fee_pct_per_side"], E["adverse_execution_bps"], q["qty"], net_fee)
     qty = m["filled_qty"]
@@ -179,9 +194,11 @@ def execute_entry(c, cl, strategy, ev, facts, liq, rid, oid, timing=None):
     price = m["ticket_over_qty_usd"]   # chase is measured fee-inclusive (unchanged, not loosened)
     chase = (price / ev["leader_price_usd"] - 1) * 100 if ev["leader_price_usd"] else None
     if deterioration > E["max_quote_deterioration_pct"]:
-        fail_order(c, oid, rid, "FAILED", f"slippage_vs_decision:{deterioration:.1f}%"); return "FAILED", "slippage"
+        msg = f"slippage_vs_decision={deterioration:.2f}%>{E['max_quote_deterioration_pct']}%"
+        fail_order(c, oid, rid, "FAILED", msg); return "FAILED", msg
     if chase is not None and chase > E["max_chase_vs_leader_pct"]:
-        fail_order(c, oid, rid, "FAILED", f"chase_vs_leader:{chase:.1f}%"); return "FAILED", "chase"
+        msg = f"chase_vs_leader={chase:.2f}%>{E['max_chase_vs_leader_pct']}%"
+        fail_order(c, oid, rid, "FAILED", msg); return "FAILED", msg
     venue_fee, adverse, cost = m["venue_fee_usd"], m["adverse_embedded_usd"], m["cash_debit_usd"]
     with db.tx(c):
         o = c.execute("SELECT state FROM orders WHERE id=?", (oid,)).fetchone()
@@ -222,16 +239,23 @@ def process_event(c, cl, ev):
         if not sel: D("SKIP", "eligibility", "no_active_leader_selection"); continue
         if sel.get("classification", "ORIGINAL") != "ORIGINAL":
             D("SKIP", "eligibility", "selection_not_original:" + sel["classification"]); continue
-        if ev["leader_wallet"] in watch: D("SKIP", "eligibility", "leader_watch_only:qualification_blocked_or_rejected"); continue
+        if ev["leader_wallet"] in watch:
+            D("SKIP", "eligibility", f"leader_watch_only:wallet={ev['leader_wallet'][:8]}", detail={"values": {"wallet": ev["leader_wallet"]}}); continue
         if sel["status"] == "EMPTY": D("SKIP", "eligibility", "leader_selection_empty"); continue
-        if ev["leader_wallet"] not in leaders: D("SKIP", "eligibility", "leader_not_in_active_selection"); continue
-        if (ev["usd_value"] or 0) < R["min_leader_trade_usd"]: D("SKIP", "eligibility", "leader_trade_below_min"); continue
+        if ev["leader_wallet"] not in leaders:
+            D("SKIP", "eligibility", f"leader_not_in_active_selection(wallet={ev['leader_wallet'][:8]})"); continue
+        if (ev["usd_value"] or 0) < R["min_leader_trade_usd"]:
+            D("SKIP", "eligibility", f"leader_trade_below_min(usd={float(ev['usd_value'] or 0):.2f}<{R['min_leader_trade_usd']})",
+              detail={"values": {"usd_value": ev["usd_value"], "min_usd": R["min_leader_trade_usd"]}}); continue
         last_start = float(db.get_control(c, "last_start") or 0)
         if last_start and ev["block_time"] and ev["block_time"] < last_start - 2.0:
-            D("SKIP", "freshness", f"stale_missed_buy_after_restart:bt<{last_start:.0f}"); continue
+            D("SKIP", "freshness", f"stale_missed_buy_after_restart(bt={ev['block_time']:.0f}<start={last_start:.0f})"); continue
         if ev["block_time"] is None or now() - ev["block_time"] > E["max_event_age_s"]:
-            D("SKIP", "freshness", f"stale_event:{(now() - (ev['block_time'] or 0)):.0f}s"); continue
-        if db.get_control(c, "entries_paused") == "1": D("SKIP", "pause", "entries_paused"); continue
+            age = (now() - (ev["block_time"] or 0))
+            D("SKIP", "freshness", f"stale_event(age={age:.1f}s>{E['max_event_age_s']}s)", detail={"values": {"age_s": round(age, 2), "max_s": E["max_event_age_s"]}}); continue
+        live_gate.check_daily_loss_limit(c)
+        ok_mode, mode_why = live_gate.entries_allowed(c)
+        if not ok_mode: D("SKIP", "pause", mode_why); continue
         lr = limit_reasons(c, strategy, ev["mint"])
         if lr: D("SKIP", "limits", ";".join(lr)); continue
         try:
@@ -240,7 +264,7 @@ def process_event(c, cl, ev):
             timing.setdefault("checks_done", now())
         except Exception as e:
             D("SKIP", "data", f"data_error:{e}"[:200]); continue
-        if stage: D("SKIP", stage, reason, evidence_ids=ev_ids); continue
+        if stage: D("SKIP", stage, reason, evidence_ids=ev_ids, detail={"values": {"token": facts, "liquidity": liq}}); continue
         gid = None
         if strategy == "grok":
             ok, why, gid = grok_gate(c, cl, ev, facts, liq)
@@ -270,11 +294,11 @@ def process_event(c, cl, ev):
             elif not tl["active"]:
                 DT("SKIP", "test_lane", f"test_lane_complete:{tl['closed_trades']}_closed_trades")
             elif (ev["usd_value"] or 0) < R["min_leader_trade_usd"]:
-                DT("SKIP", "eligibility", "leader_trade_below_min")
+                DT("SKIP", "eligibility", f"leader_trade_below_min(usd={float(ev['usd_value'] or 0):.2f}<{R['min_leader_trade_usd']})")
             elif ev["block_time"] is None or now() - ev["block_time"] > E["max_event_age_s"]:
-                DT("SKIP", "freshness", f"stale_event:{(now() - (ev['block_time'] or 0)):.0f}s")
-            elif db.get_control(c, "entries_paused") == "1":
-                DT("SKIP", "pause", "entries_paused")
+                DT("SKIP", "freshness", f"stale_event(age={(now() - (ev['block_time'] or 0)):.1f}s>{E['max_event_age_s']}s)")
+            elif not live_gate.entries_allowed(c)[0]:
+                DT("SKIP", "pause", live_gate.entries_allowed(c)[1])
             else:
                 lr = limit_reasons(c, strategy, ev["mint"])
                 if lr:
@@ -288,7 +312,7 @@ def process_event(c, cl, ev):
                         DT("SKIP", "data", f"data_error:{e}"[:200])
                         stage = "ERR"
                     if stage and stage != "ERR":
-                        DT("SKIP", stage, reason, evidence_ids=ev_ids)
+                        DT("SKIP", stage, reason, evidence_ids=ev_ids, detail={"values": {"token": facts, "liquidity": liq}})
                     elif not stage:
                         if now() - ev["block_time"] > E["max_event_age_s"]:
                             DT("SKIP", "freshness", "stale_after_checks", evidence_ids=ev_ids)

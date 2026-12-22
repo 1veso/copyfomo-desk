@@ -88,6 +88,7 @@ def connect(path=None):
     return c
 
 ADD_COLUMNS = {
+    "accounts": [("ledger", "TEXT DEFAULT 'paper'")],
     "selections": [("classification", "TEXT"), ("watch_json", "TEXT"), ("source", "TEXT")],
     "eval_windows": [("classification", "TEXT"), ("original_kind", "TEXT")],
     "fills": [("swap_price_usd", "REAL"), ("basis_price_usd", "REAL"), ("price_semantics", "TEXT"),
@@ -95,10 +96,10 @@ ADD_COLUMNS = {
     "watch_cursor": [("page_before", "TEXT"), ("session_head", "TEXT"), ("session_head_slot", "INTEGER"), ("catchup_status", "TEXT"),
                      ("backlog_pages", "INTEGER")],
     "wallet_history": [("failed_sigs", "INTEGER")],
-    "cash_ledger": [("archived", "INTEGER DEFAULT 0"), ("archive_note", "TEXT")],
-    "positions": [("archived", "INTEGER DEFAULT 0"), ("archive_note", "TEXT")],
-    "orders": [("archived", "INTEGER DEFAULT 0"), ("archive_note", "TEXT")],
-    "reservations": [("archived", "INTEGER DEFAULT 0"), ("archive_note", "TEXT")],
+    "cash_ledger": [("archived", "INTEGER DEFAULT 0"), ("archive_note", "TEXT"), ("ledger", "TEXT DEFAULT 'paper'")],
+    "positions": [("archived", "INTEGER DEFAULT 0"), ("archive_note", "TEXT"), ("ledger", "TEXT DEFAULT 'paper'")],
+    "orders": [("archived", "INTEGER DEFAULT 0"), ("archive_note", "TEXT"), ("ledger", "TEXT DEFAULT 'paper'")],
+    "reservations": [("archived", "INTEGER DEFAULT 0"), ("archive_note", "TEXT"), ("ledger", "TEXT DEFAULT 'paper'")],
     "decisions": [("archived", "INTEGER DEFAULT 0"), ("archive_note", "TEXT")],
 }
 
@@ -128,7 +129,9 @@ def init(c):
     c.execute("INSERT OR IGNORE INTO rules_versions VALUES(?,?,?)", (config.RULES_VERSION, json.dumps(config.RULES, sort_keys=True), t))
     for s in config.ALL_STRATEGIES:
         start = config.RULES["test_lane"]["starting_cash_usd"] if s == config.TEST_STRATEGY else config.RULES["paper_starting_cash_usd"]
-        c.execute("INSERT OR IGNORE INTO accounts VALUES(?,?,?)", (s, start, t))
+        c.execute("INSERT OR IGNORE INTO accounts(strategy,starting_cash,created_at,ledger) VALUES(?,?,?,'paper')", (s, start, t))
+    c.execute("INSERT OR IGNORE INTO accounts(strategy,starting_cash,created_at,ledger) VALUES('live',0.0,?,'live')", (t,))
+    c.execute("INSERT OR IGNORE INTO control VALUES('desk_mode','PAPER',?,'init')", (t,))
     c.execute("INSERT OR IGNORE INTO control VALUES('entries_paused','0',?,'init')", (t,))
     c.execute("INSERT OR IGNORE INTO control VALUES('grok_entries_approved','0',?,'init')", (t,))
     c.execute("INSERT OR IGNORE INTO control VALUES('grok_hard_cap_usd',?,?,'init')",
@@ -342,3 +345,28 @@ def safe_delete_rows(c, table, where_sql, params=(), reason="cleanup", backup_di
     with tx(c):
         n = c.execute(f"DELETE FROM {table} WHERE {where_sql}", tuple(params)).rowcount
     return {"deleted": n, "backup": bak}
+
+
+def ledger_summary(c, ledger="paper"):
+    """Separate summary for paper vs live ledger (never mixed)."""
+    accts = c.execute("SELECT strategy, starting_cash FROM accounts WHERE COALESCE(ledger,'paper')=?", (ledger,)).fetchall()
+    out = {"ledger": ledger, "accounts": {}, "open_positions": 0, "closed_positions": 0, "realized_pnl_usd": 0.0}
+    for a in accts:
+        st = a["strategy"]
+        delta = c.execute("SELECT COALESCE(SUM(delta),0) FROM cash_ledger WHERE strategy=? AND COALESCE(ledger,'paper')=? AND COALESCE(archived,0)=0",
+                          (st, ledger)).fetchone()[0]
+        op = c.execute("SELECT COUNT(*) FROM positions WHERE strategy=? AND COALESCE(ledger,'paper')=? AND state IN ('OPEN','UNSELLABLE') AND COALESCE(archived,0)=0",
+                       (st, ledger)).fetchone()[0]
+        cl = c.execute("SELECT COUNT(*) n, COALESCE(SUM(realized_proceeds_usd - entry_cost_usd),0) pnl FROM positions WHERE strategy=? AND COALESCE(ledger,'paper')=? AND state='CLOSED' AND COALESCE(archived,0)=0",
+                       (st, ledger)).fetchone()
+        out["accounts"][st] = {
+            "starting_cash": round(float(a["starting_cash"] or 0), 4),
+            "cash": round(float(a["starting_cash"] or 0) + float(delta or 0), 4),
+            "open_positions": int(op),
+            "closed_positions": int(cl["n"]),
+            "realized_pnl_usd": round(float(cl["pnl"] or 0), 4),
+        }
+        out["open_positions"] += int(op)
+        out["closed_positions"] += int(cl["n"])
+        out["realized_pnl_usd"] = round(out["realized_pnl_usd"] + float(cl["pnl"] or 0), 4)
+    return out

@@ -1,7 +1,7 @@
 """Desk daemon: independent threads, each with its own SQLite connection.
 PAPER ONLY - there is no code path that signs or sends a transaction."""
 import gzip, json, os, shutil, signal, sqlite3, threading, time, traceback
-from . import config, db, entries, exits, reconcile, evaluation, leaders, watcher, dashboard
+from . import config, db, entries, exits, reconcile, evaluation, leaders, watcher, dashboard, live_gate
 from .solana import RPC, sanitize_secret
 from .ws_watcher import HeliusWSWatcher
 from .jupiter import JupiterClient
@@ -19,7 +19,7 @@ def write_heartbeat(c):
         hp = os.path.join(config.DATA_DIR, "heartbeat.json")
         tmp = hp + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"ts": t, "pid": os.getpid(), "mode": config.MODE, "rules_version": config.RULES_VERSION}, f)
+            json.dump({"ts": t, "pid": os.getpid(), "mode": live_gate.get_mode(c), "rules_version": config.RULES_VERSION}, f)
         os.replace(tmp, hp)
     except Exception:
         pass
@@ -42,6 +42,8 @@ def loop(name, interval, fn):
 def main():
     os.makedirs(config.DATA_DIR, exist_ok=True)
     c = db.connect(); db.init(c)
+    boot_mode = live_gate.enforce_safe_boot_mode(c)
+    L.info("boot_mode=%s (restart never boots in LIVE)", boot_mode)
     with open(os.path.join(config.DATA_DIR, "desk.pid"), "w") as f: f.write(str(os.getpid()))
     n = reconcile.run(c, startup=True)
     c.execute("UPDATE selection_refreshes SET status='FAILED', error='interrupted_by_restart', finished_at=? WHERE status='RUNNING'", (now(),))

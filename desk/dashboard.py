@@ -1,10 +1,40 @@
 """Local dashboard (stdlib http.server), bound to 127.0.0.1:%d. Read-only except the
 entry-pause toggle (POST /api/pause|resume), which never touches exits.""" % 8797
+from .jupiter import JupiterClient
 import json, os
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
-from . import config, db, evaluation, leaders, grok as grokmod, trace as tr
+from . import live_gate, executor, exits, config, db, evaluation, leaders, grok as grokmod, trace as tr
 from .util import now
+
+
+def _dual_cost_models(c):
+    """Build Copyfomo (2%/side + gas) vs Jupiter direct (0.10% Swap V2 + gas) comparison for unarchived paper trades."""
+    rows = c.execute("""SELECT * FROM positions WHERE COALESCE(ledger,'paper')='paper'
+        AND state='CLOSED' AND COALESCE(archived,0)=0 ORDER BY id DESC LIMIT 50""").fetchall()
+    trades = []
+    by_strat = {}
+    for p in rows:
+        p = dict(p)
+        ef = [dict(r) for r in c.execute("SELECT * FROM fills WHERE order_id=? AND COALESCE(archived,0)=0", (p["entry_order_id"],)).fetchall()]
+        xf = [dict(r) for r in c.execute("""SELECT f.* FROM fills f JOIN orders o ON f.order_id=o.id
+            WHERE o.position_id=? AND o.kind='EXIT' AND COALESCE(f.archived,0)=0""", (p["id"],)).fetchall()]
+        dc = executor.compute_dual_cost_trade(p["entry_cost_usd"], p["ticket_usd"], p["realized_proceeds_usd"], ef, xf)
+        trades.append({"position_id": p["id"], "strategy": p["strategy"], "symbol": p["symbol"], "mint": p["mint"], **dc})
+        ag = by_strat.setdefault(p["strategy"], {"trades": 0, "copyfomo_pnl_usd": 0.0, "jupiter_direct_pnl_usd": 0.0,
+                                                 "copyfomo_fees_usd": 0.0, "jupiter_direct_fees_usd": 0.0, "fee_savings_usd": 0.0})
+        ag["trades"] += 1
+        ag["copyfomo_pnl_usd"] = round(ag["copyfomo_pnl_usd"] + dc["copyfomo"]["pnl_usd"], 4)
+        ag["jupiter_direct_pnl_usd"] = round(ag["jupiter_direct_pnl_usd"] + dc["jupiter_direct"]["pnl_usd"], 4)
+        ag["copyfomo_fees_usd"] = round(ag["copyfomo_fees_usd"] + dc["copyfomo"]["venue_fees_usd"], 4)
+        ag["jupiter_direct_fees_usd"] = round(ag["jupiter_direct_fees_usd"] + dc["jupiter_direct"]["venue_fees_usd"], 4)
+        ag["fee_savings_usd"] = round(ag["fee_savings_usd"] + dc["fee_savings_usd"], 4)
+    return {
+        "copyfomo_model": f"{config.RULES['costs']['copyfomo_fee_pct_per_side']}% per side + Solana gas",
+        "jupiter_direct_model": f"{executor.JUPITER_DOCS_VERIFIED['paper_comparison_fee_pct_per_side']}% per side (Swap V2 Meta-Aggregator 10 bps; 0 bps Router /build) + Solana gas",
+        "by_strategy": by_strat,
+        "trades": trades,
+    }
 
 def state(c):
     st = evaluation.component_status(c)
@@ -36,7 +66,7 @@ def state(c):
     scout = leaders.latest_scout_summary(c)
     grok_gate = {"approved": grokmod.manual_approved(c), "hard_cap_usd": grokmod.hard_cap_usd(c)}
     hb = db.get_control(c, "heartbeat_at")
-    return {"now": now(), "heartbeat_at": float(hb) if hb else None, "mode": config.MODE, "live_execution": config.LIVE_EXECUTION_STATUS, "rules_version": config.RULES_VERSION,
+    return {"now": now(), "heartbeat_at": float(hb) if hb else None, "mode": live_gate.get_mode(c), "valid_modes": list(live_gate.VALID_MODES), "live_gate": live_gate.evaluate_live_gate(c), "ledgers": {"paper": db.ledger_summary(c, "paper"), "live": db.ledger_summary(c, "live")}, "dual_cost_models": _dual_cost_models(c), "jupiter_docs": executor.JUPITER_DOCS_VERIFIED, "live_execution": config.LIVE_EXECUTION_STATUS, "rules_version": config.RULES_VERSION,
             "entries_paused": db.get_control(c, "entries_paused") == "1", "last_start": db.get_control(c, "last_start"),
             "components": st, "selection": sel, "coverage": coverage, "trial": trial, "selections": sels,
             "comparison": evaluation.compare(c), "candidates": cands, "refreshes": refs,
@@ -61,12 +91,36 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200 if t else 404, json.dumps(t, default=str))
             self._send(404, "{}")
         finally: c.close()
+    def _read_json(self):
+        try:
+            ln = int(self.headers.get("Content-Length") or 0)
+            if ln <= 0: return {}
+            return json.loads(self.rfile.read(ln).decode("utf-8"))
+        except Exception:
+            return {}
     def do_POST(self):
         u = urlparse(self.path); c = db.connect()
         try:
+            body = self._read_json()
             if u.path in ("/api/pause", "/api/resume"):
                 db.set_control(c, "entries_paused", "1" if u.path.endswith("pause") else "0", "dashboard")
-                return self._send(200, json.dumps({"entries_paused": u.path.endswith("pause")}))
+                return self._send(200, json.dumps({"entries_paused": u.path.endswith("pause"), "mode": live_gate.get_mode(c)}))
+            if u.path == "/api/emergency/stop-entries":
+                return self._send(200, json.dumps(live_gate.emergency_stop_entries(c, actor="dashboard")))
+            if u.path == "/api/emergency/sell-all":
+                if body.get("confirm") != live_gate.SELL_ALL_CONFIRM_TEXT:
+                    return self._send(400, json.dumps({"ok": False, "error": "confirmation required: send confirm='SELL_ALL'"}))
+                jup = JupiterClient()
+                return self._send(200, json.dumps(exits.sell_all_open_positions(c, jup, actor="dashboard"), default=str))
+            if u.path == "/api/mode":
+                target = str(body.get("mode") or "").upper()
+                if target not in live_gate.VALID_MODES:
+                    return self._send(400, json.dumps({"ok": False, "error": "invalid mode"}))
+                ok, info = live_gate.set_mode(c, target, actor="dashboard")
+                return self._send(200 if ok else 403, json.dumps({"ok": ok, **info}))
+            if u.path == "/api/live/unlock":
+                ok, info = live_gate.unlock_live(c, typed_text=str(body.get("typed_text") or ""), actor="dashboard")
+                return self._send(200 if ok else 403, json.dumps({"ok": ok, **info}))
             self._send(404, "{}")
         finally: c.close()
 

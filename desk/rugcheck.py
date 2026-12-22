@@ -3,8 +3,9 @@ fixtures (fixtures/fx_*.json, see docs/rugcheck_semantics.md):
  * full report has NO top-level lpLockedPct -> use /report/summary lpLockedPct (aggregate)
    and markets[].lp.lpLockedPct as cross-check.
  * report.token.mintAuthority / freezeAuthority: pubkey string or null (revoked).
- * topHolders[].pct is PERCENT units (9.48 == 9.48%), sorted desc, max 20 rows; AMM pools
-   appear in the list -> identify by knownAccounts[owner].type in {AMM, LOCKER}.
+ * topHolders[].pct is PERCENT units (9.48 == 9.48%), sorted desc, max 20 rows; liquidity pools,
+   bonding curves, lockers, and burn addresses are excluded using knownAccounts, report.markets[],
+   and known Solana burn addresses. Exchange (CEX) and unknown wallets still count.
  * token_extensions null for SPL; for Token-2022 a dict with ALL extension keys, value null = inactive.
  * detectedAt = first detection time, NOT report freshness -> freshness is our fetch time.
  * unknown mint -> HTTP 400 {"error":"invalid token mint"}; summary 400 "unable to generate report".
@@ -13,6 +14,86 @@ from . import config
 from .util import http_json, HttpError, Timeout, now
 
 BASE = "https://api.rugcheck.xyz/v1"
+
+EXCLUDED_KNOWN_TYPES = {"AMM", "LOCKER", "BONDING_CURVE", "LP", "POOL", "BURN", "LAUNCHPAD"}
+KEEP_KNOWN_TYPES = {"EXCHANGE", "CEX", "CREATOR", "DEV", "INSIDER"}
+EXCLUDED_NAME_SUBSTRS = (
+    "bonding curve", "liquidity pool", "amm", "locker", "token lock",
+    "burn", "incinerator", "pump fun", "pump.fun", "launchlab",
+    "raydium", "orca", "meteora", "streamflow", "unicrypt", "pinklock",
+)
+EXCHANGE_NAME_SUBSTRS = (
+    "binance", "coinbase", "okx", "bybit", "kraken", "gate.io", "mexc",
+    "kucoin", "bitget", "htx", "huobi", "upbit", "robinhood", "crypto.com",
+)
+BURN_ADDRESSES = {
+    "11111111111111111111111111111111",
+    "1nc1nerator11111111111111111111111111111111",
+    "dead111111111111111111111111111111111111111",
+}
+
+
+def _collect_market_accounts(rep):
+    """Collect pool/LP/vault/bonding-curve account addresses from report.markets[]."""
+    accts = set()
+    for m in (rep.get("markets") or []):
+        if not isinstance(m, dict):
+            continue
+        for k in ("pubkey", "liquidityA", "liquidityB"):
+            v = m.get(k)
+            if isinstance(v, str) and v:
+                accts.add(v)
+        lp = m.get("lp") or {}
+        if isinstance(lp, dict):
+            for k in ("base", "quote", "lpMint"):
+                v = lp.get(k)
+                if isinstance(v, str) and v:
+                    accts.add(v)
+    return accts
+
+
+def _is_burn_address(addr):
+    if not isinstance(addr, str) or not addr:
+        return False
+    if addr in BURN_ADDRESSES:
+        return True
+    lo = addr.lower()
+    return lo.startswith("1nc1nerator") or lo.startswith("dead11111")
+
+
+def classify_holder_exclusion(h, known, market_accounts):
+    """Return exclusion reason string if holder should be excluded from top-10, else None.
+    Excludes liquidity pools, bonding curves, lockers, and burn addresses.
+    Exchange wallets and unknown wallets MUST still count (return None)."""
+    own = h.get("owner") or ""
+    addr = h.get("address") or ""
+
+    # 1. Known Solana burn addresses
+    if _is_burn_address(own) or _is_burn_address(addr):
+        return "BURN_ADDRESS"
+
+    # 2. Check RugCheck knownAccounts (owner and token account address)
+    for role, key in (("owner", own), ("address", addr)):
+        ka = known.get(key)
+        if not isinstance(ka, dict):
+            continue
+        ktype = str(ka.get("type") or "").upper()
+        kname = str(ka.get("name") or "")
+        kname_lo = kname.lower()
+        # Explicitly keep exchanges / CEX / creator wallets
+        if ktype in KEEP_KNOWN_TYPES or any(ex in kname_lo for ex in EXCHANGE_NAME_SUBSTRS):
+            return None
+        if ktype in EXCLUDED_KNOWN_TYPES:
+            return f"knownAccount:{ktype}({kname})" if kname else f"knownAccount:{ktype}"
+        if any(sub in kname_lo for sub in EXCLUDED_NAME_SUBSTRS):
+            return f"knownAccount_name:{kname}"
+
+    # 3. Token's market accounts (LP vaults, pool PDAs, bonding curves from report.markets[])
+    if own in market_accounts or addr in market_accounts:
+        return "MARKET_ACCOUNT"
+
+    return None
+
 
 class RugcheckClient:
     def fetch(self, mint):
@@ -25,6 +106,7 @@ class RugcheckClient:
             except (Timeout, OSError) as e:
                 out[k] = None; out[k + "_status"] = None; out[k + "_error"] = "timeout/net: " + str(e)[:200]
         return out
+
 
 def normalize(raw):
     """Return (facts, missing). facts only contain fields we could verify."""
@@ -49,18 +131,28 @@ def normalize(raw):
         tf = rep.get("transferFee") or {}
         f["transfer_fee_pct"] = tf.get("pct", 0) or 0
         known = rep.get("knownAccounts") or {}
+        market_accounts = _collect_market_accounts(rep)
         th = rep.get("topHolders")
         if not isinstance(th, list): missing.append("topHolders")
         else:
-            ex = {"AMM", "LOCKER"}
-            hs = [h for h in th if (known.get(h.get("owner")) or {}).get("type") not in ex
-                  and (known.get(h.get("address")) or {}).get("type") not in ex]
+            hs = []
+            excluded = []
+            for h in th:
+                ex_reason = classify_holder_exclusion(h, known, market_accounts)
+                if ex_reason:
+                    excluded.append({
+                        "owner": h.get("owner"), "address": h.get("address"),
+                        "pct": round(float(h.get("pct") or 0), 4), "reason": ex_reason,
+                    })
+                else:
+                    hs.append(h)
             pcts = [float(h["pct"]) for h in hs if isinstance(h.get("pct"), (int, float))]
             if len(pcts) != len(hs): missing.append("topHolders.pct")
             if not th: missing.append("topHolders.empty")
             f["top10_pct"] = round(sum(sorted(pcts, reverse=True)[:10]), 4)
             f["max_holder_pct"] = round(max(pcts), 4) if pcts else 0.0
-            f["holders_excluded_amm_locker"] = len(th) - len(hs)
+            f["holders_excluded_amm_locker"] = len(excluded)
+            f["holders_excluded"] = excluded
             f["insider_holders"] = sum(1 for h in th if h.get("insider"))
         liq = rep.get("totalMarketLiquidity")
         if not isinstance(liq, (int, float)): missing.append("totalMarketLiquidity")
@@ -82,23 +174,46 @@ def normalize(raw):
             missing.append("contradiction:tokenProgram")
     return f, missing
 
+
 def check(facts, missing, R=None):
-    """Deterministic token rules. Returns (ok, reasons)."""
+    """Deterministic token rules with real measured values in every rejection reason. Returns (ok, reasons)."""
     T = (R or config.RULES)["token"]; reasons = []
     if missing: return False, ["missing:" + ",".join(missing)]
-    if now() - (facts.get("fetched_at") or 0) > T["rugcheck_max_age_s"]: reasons.append("rugcheck_stale")
-    if T["require_mint_revoked"] and facts.get("mint_authority"): reasons.append("mint_authority_enabled")
-    if T["require_freeze_revoked"] and facts.get("freeze_authority"): reasons.append("freeze_authority_enabled")
-    if facts.get("token_program") not in T["allowed_token_programs"]: reasons.append("token_program_unknown")
+    age = now() - (facts.get("fetched_at") or 0)
+    if age > T["rugcheck_max_age_s"]:
+        reasons.append(f"rugcheck_stale(age={age:.0f}s>{T['rugcheck_max_age_s']}s)")
+    if T["require_mint_revoked"] and facts.get("mint_authority"):
+        reasons.append(f"mint_authority_enabled({str(facts['mint_authority'])[:8]})")
+    if T["require_freeze_revoked"] and facts.get("freeze_authority"):
+        reasons.append(f"freeze_authority_enabled({str(facts['freeze_authority'])[:8]})")
+    if facts.get("token_program") not in T["allowed_token_programs"]:
+        reasons.append(f"token_program_unknown({facts.get('token_program')})")
     bad_ext = [e for e in facts.get("extensions", []) if e not in T["allowed_t22_extensions"]]
-    if bad_ext: reasons.append("t22_extensions:" + ",".join(bad_ext))
-    if facts.get("transfer_fee_pct", 0) > 0: reasons.append("transfer_fee")
-    if facts.get("score_normalised", 1e9) > T["max_risk_score"]: reasons.append(f"risk_score>{T['max_risk_score']}")
-    if facts.get("lp_locked_pct", 0) < T["min_lp_locked_pct"]: reasons.append(f"lp_locked<{T['min_lp_locked_pct']}")
-    if facts.get("top10_pct", 100) > T["max_top10_pct"]: reasons.append(f"top10>{T['max_top10_pct']}")
-    if facts.get("max_holder_pct", 100) > T["max_single_holder_pct"]: reasons.append(f"holder>{T['max_single_holder_pct']}")
-    if facts.get("liquidity_usd", 0) < T["min_liquidity_usd"]: reasons.append("liquidity_low")
-    if T["reject_rugged"] and facts.get("rugged"): reasons.append("rugged")
-    if T["reject_danger_risks"] and any(r.get("level") == "danger" for r in facts.get("risks", [])): reasons.append("danger_risk")
-    if T["reject_insider_networks"] and (facts.get("insider_networks") or facts.get("graph_insiders")): reasons.append("insider_network")
+    if bad_ext:
+        reasons.append("t22_extensions:" + ",".join(bad_ext))
+    tf_pct = facts.get("transfer_fee_pct", 0)
+    if tf_pct > 0:
+        reasons.append(f"transfer_fee={tf_pct:.2f}%>0")
+    score = facts.get("score_normalised", 1e9)
+    if score > T["max_risk_score"]:
+        reasons.append(f"risk_score={score:.1f}>{T['max_risk_score']}")
+    lp = facts.get("lp_locked_pct", 0)
+    if lp < T["min_lp_locked_pct"]:
+        reasons.append(f"lp_locked={lp:.2f}%<{T['min_lp_locked_pct']}%")
+    top10 = facts.get("top10_pct", 100)
+    if top10 > T["max_top10_pct"]:
+        reasons.append(f"top10={top10:.2f}%>{T['max_top10_pct']}%")
+    max_h = facts.get("max_holder_pct", 100)
+    if max_h > T["max_single_holder_pct"]:
+        reasons.append(f"holder={max_h:.2f}%>{T['max_single_holder_pct']}%")
+    liq = facts.get("liquidity_usd", 0)
+    if liq < T["min_liquidity_usd"]:
+        reasons.append(f"liquidity_low(usd={liq:.0f}<{T['min_liquidity_usd']})")
+    if T["reject_rugged"] and facts.get("rugged"):
+        reasons.append("rugged=true")
+    danger = [r.get("name") for r in facts.get("risks", []) if r.get("level") == "danger"]
+    if T["reject_danger_risks"] and danger:
+        reasons.append(f"danger_risk({','.join(str(x) for x in danger[:3])})")
+    if T["reject_insider_networks"] and (facts.get("insider_networks") or facts.get("graph_insiders")):
+        reasons.append(f"insider_network(nets={facts.get('insider_networks',0)},graph={facts.get('graph_insiders',False)})")
     return (not reasons), reasons

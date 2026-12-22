@@ -80,7 +80,7 @@ class TestEntries(Base):
         self.assertEqual(decisions(self.c, ev)["baseline"]["reason"], "no_active_leader_selection")
     def test_leader_not_selected(self):
         ev = event(self.c, wallet="Other111"); entries.process_event(self.c, clients(), ev)
-        self.assertEqual(decisions(self.c, ev)["baseline"]["reason"], "leader_not_in_active_selection")
+        self.assertTrue(decisions(self.c, ev)["baseline"]["reason"].startswith("leader_not_in_active_selection"))
     def test_stale_event(self):
         ev = event(self.c, age=300); rug = FakeRug(); entries.process_event(self.c, clients(rug=rug), ev)
         self.assertTrue(decisions(self.c, ev)["baseline"]["reason"].startswith("stale_event")); self.assertEqual(rug.calls, 0)
@@ -120,7 +120,7 @@ class TestEntries(Base):
         e1 = event(self.c); entries.process_event(self.c, clients(), e1)
         db.set_control(self.c, "entries_paused", "1")
         e2 = event(self.c, mint=mint(5)); entries.process_event(self.c, clients(), e2)
-        self.assertEqual(decisions(self.c, e2)["baseline"]["reason"], "entries_paused")
+        self.assertTrue(decisions(self.c, e2)["baseline"]["reason"].startswith("entries_paused"))
         jup = FakeJup(price=0.0004)   # -60% -> stop loss while paused
         exits.tick(self.c, jup)
         self.assertEqual(self.c.execute("SELECT state, close_reason FROM positions WHERE strategy='baseline'").fetchone()[1], "STOP_LOSS")
@@ -137,7 +137,7 @@ class TestEntries(Base):
         ev = event(self.c); entries.process_event(self.c, clients(jup=jup), ev); d = decisions(self.c, ev)
         self.assertEqual(d["baseline"]["verdict"], "ORDER_UNKNOWN")
         x = entries.exposure(self.c, "baseline"); self.assertEqual(x["reserved_n"], 1)   # still counts against limits
-        self.assertIn("entry_pending_same_token", entries.limit_reasons(self.c, "baseline", GOOD))
+        self.assertTrue(any(r.startswith("entry_pending_same_token") for r in entries.limit_reasons(self.c, "baseline", GOOD)))
         reconcile.run(self.c, startup=True)
         self.assertEqual(entries.exposure(self.c, "baseline")["reserved_n"], 0)
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM positions").fetchone()[0], 0)
@@ -374,7 +374,7 @@ class TestTokenRulesT1u(unittest.TestCase):
     def test_lp_below_90_fails(self):
         ok, rs = self.chk(lambda r: r["summary"].__setitem__("lpLockedPct", 85.0)); self.assertFalse(ok)
     def test_risk_score(self):
-        ok, rs = self.chk(lambda r: r["report"].__setitem__("score_normalised", 80)); self.assertFalse(ok); self.assertIn("risk_score>50", rs)
+        ok, rs = self.chk(lambda r: r["report"].__setitem__("score_normalised", 80)); self.assertFalse(ok); self.assertTrue(any("risk_score=80" in r and ">50" in r for r in rs), rs)
         ok, rs = self.chk(lambda r: r["report"].pop("score_normalised")); self.assertFalse(ok)
 
 # ---------- t1u: watcher never skips silently ----------

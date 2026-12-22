@@ -12,11 +12,24 @@ button{background:#263049;color:#dfe7ff;border:1px solid #33405e;border-radius:6
 pre{white-space:pre-wrap;font-size:11px;max-height:420px;overflow:auto;background:#0b0d11;padding:8px;border-radius:6px}
 a{color:#8fb8ff;cursor:pointer}
 </style></head><body>
-<header><h1>Copyfomo Trading Desk</h1><span class="b warn">PAPER ONLY</span><span id="live" class="b bad"></span>
-<span id="rv" class="b n"></span><span id="pause"></span><button onclick="post('pause')">Pause entries</button><button onclick="post('resume')">Resume entries</button><span id="ts" style="margin-left:auto;color:#778"></span></header>
+<header><h1>Copyfomo Trading Desk</h1><span id="modebadge" class="b warn" style="font-size:13px;padding:4px 10px">MODE: PAPER</span><span id="live" class="b bad"></span>
+<span id="rv" class="b n"></span><span id="pause"></span><button onclick="stopEntries()" style="background:#5a2222;border-color:#8a3333">Stop new entries</button><button onclick="sellAll()" style="background:#7a1c1c;border-color:#b32d2d">Sell all</button><button onclick="post('resume')">Resume entries</button><span id="ts" style="margin-left:auto;color:#778"></span></header>
 <main>
 <div class="grid"><div class="card"><h2>Components</h2><table id="comp"></table></div>
 <div class="card"><h2>Leader selection</h2><div id="sel"></div></div></div>
+<div class="grid">
+  <div class="card"><h2>LIVE Switch &amp; 6-Condition Gate</h2><div id="livegate"></div></div>
+  <div class="card"><h2>Separate Ledgers (Paper vs Live)</h2><div id="ledgers"></div></div>
+</div>
+<div class="card"><h2>Dual Cost Models (Paper): Copyfomo 2%/side+gas vs Jupiter Direct</h2><div id="dualcost"></div></div>
+<div class="grid">
+  <div class="card"><h2>Per-Lane Funnel</h2><table id="funnels"></table></div>
+  <div class="card"><h2>Temporary TEST Lane</h2><div id="testlane"></div></div>
+</div>
+<div class="grid">
+  <div class="card"><h2>Helius Credit Meter</h2><div id="heliusbox"></div></div>
+  <div class="card"><h2>Continuous Leader Scout</h2><div id="scoutbox"></div></div>
+</div>
 <div class="card"><h2>Trial status</h2><div id="trial"></div></div>
 <h2>Per-wallet qualification &amp; evidence coverage</h2><table id="cov"></table>
 <h2>Strategies (rules-only baseline vs Grok-filtered) — starting paper balance $320 each</h2><div class="grid" id="metrics"></div>
@@ -30,7 +43,9 @@ a{color:#8fb8ff;cursor:pointer}
 const pc=x=>x==null?'UNKNOWN':f(x*100,0)+'%';
 const f=(x,d=2)=>x==null?'—':(+x).toFixed(d), t=s=>s?new Date(s*1000).toLocaleString('de-DE',{timeZone:'Europe/Berlin'}):'—', sh=s=>s?s.slice(0,6)+'…':'';
 const cls=s=>s=='OK'?'ok':(s&&s.startsWith('BLOCKED')||s=='ERROR'||s=='NONE'||s=='STALE')?'bad':'warn';
-async function post(p){await fetch('/api/'+p,{method:'POST'});load()}
+async function post(p,body){await fetch('/api/'+p,{method:'POST',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});load()}
+async function stopEntries(){await post('emergency/stop-entries');}
+async function sellAll(){const c=prompt('EMERGENCY SELL ALL: Type SELL_ALL to confirm closing all open positions:');if(c==='SELL_ALL'){await post('emergency/sell-all',{confirm:'SELL_ALL'});}}
 async function tr(id){const r=await fetch('/api/trace?event='+id);document.getElementById('trace').textContent=JSON.stringify(await r.json(),null,1)}
 function rows(id,head,data){document.getElementById(id).innerHTML='<tr>'+head.map(h=>'<th>'+h+'</th>').join('')+'</tr>'+data.join('')}
 function covrow(r){const h=r.history||{},l=r.live||{},w=r.history_window||{},cu=r.cursor||{};const rj=o=>Object.entries(o||{}).map(([k,v])=>k+' '+v).join(', ');
@@ -39,7 +54,11 @@ function covrow(r){const h=r.history||{},l=r.live||{},w=r.history_window||{},cu=
  <td>${h.fetched??0}/${h.decoded??0}/${h.verified_swaps??0}/${h.buys??0}/${h.sells??0} · ${h.decode_coverage_pct??0}%</td><td>${rj(h.rejected)}</td>
  <td>${l.fetched??0}/${l.decoded??0}/${l.verified_swaps??0}/${l.buys??0}/${l.sells??0}</td><td>${cu.catchup_status||'—'} ${cu.last_error?'· err':''}</td></tr>`}
 async function load(){const s=await (await fetch('/api/state')).json();
+ const mb=document.getElementById('modebadge');if(mb){mb.textContent='MODE: '+(s.mode||'PAPER');mb.className='b '+(s.mode=='LIVE'?'ok':s.mode=='PAUSED'?'bad':'warn');}
  live.textContent=s.live_execution; rv.textContent='rules '+s.rules_version; ts.textContent='updated '+t(s.now)+' (Europe/Berlin)';
+ const lg=s.live_gate||{};const lgEl=document.getElementById('livegate');if(lgEl){lgEl.innerHTML='<p>Unlock allowed: <span class="b '+(lg.allowed?'ok':'bad')+'">'+(lg.allowed?'YES':'LOCKED')+'</span></p><table>'+Object.entries(lg.conditions||{}).map(([k,v])=>'<tr><td>'+k+'</td><td><span class="b '+(v.ok?'ok':'bad')+'">'+(v.ok?'PASS':'FAIL')+'</span></td><td>'+(v.detail||'')+'</td></tr>').join('')+'</table>';}
+ const ld=s.ledgers||{};const ldEl=document.getElementById('ledgers');if(ldEl){ldEl.innerHTML='<table><tr><th>ledger</th><th>account</th><th>cash</th><th>open</th><th>closed</th><th>realized PnL</th></tr>'+['paper','live'].flatMap(l=>Object.entries((ld[l]||{}).accounts||{}).map(([a,v])=>'<tr><td><b>'+l+'</b></td><td>'+a+'</td><td>$'+f(v.cash)+'</td><td>'+v.open_positions+'</td><td>'+v.closed_positions+'</td><td>$'+f(v.realized_pnl_usd)+'</td></tr>')).join('')+'</table>';}
+ const dc=s.dual_cost_models||{};const dcEl=document.getElementById('dualcost');if(dcEl){dcEl.innerHTML='<p><b>Copyfomo:</b> '+(dc.copyfomo_model||'—')+' · <b>Jupiter direct:</b> '+(dc.jupiter_direct_model||'—')+'</p><table><tr><th>strategy</th><th>trades</th><th>Copyfomo PnL</th><th>Copyfomo fees</th><th>Jupiter PnL</th><th>Jupiter fees</th><th>savings</th></tr>'+Object.entries(dc.by_strategy||{}).map(([k,v])=>'<tr><td>'+k+'</td><td>'+v.trades+'</td><td>$'+f(v.copyfomo_pnl_usd)+'</td><td>$'+f(v.copyfomo_fees_usd)+'</td><td>$'+f(v.jupiter_direct_pnl_usd)+'</td><td>$'+f(v.jupiter_direct_fees_usd)+'</td><td>+$'+f(v.fee_savings_usd)+'</td></tr>').join('')+'</table>';}
  pause.innerHTML=s.entries_paused?'<span class="b bad">ENTRIES PAUSED (exits running)</span>':'<span class="b ok">entries enabled</span>';
  rows('comp',['component','status','detail','updated'],Object.entries(s.components).map(([k,v])=>`<tr><td>${k}</td><td><span class="b ${cls(v.status)}">${v.status}</span></td><td>${v.detail||''}</td><td>${t(v.updated_at)}</td></tr>`));
  const se=s.selection; sel.innerHTML=se?`<div><b>${se.version}</b> <span class="b ${se.status=='OK'?'ok':'warn'}">${se.status}</span> <span class="b ${se.classification=='ORIGINAL'?'n':'warn'}">${se.classification}</span><br>
