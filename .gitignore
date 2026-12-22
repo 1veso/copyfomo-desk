@@ -1,0 +1,24 @@
+# Runtime data, databases, logs, backups, caches, secrets
+data/
+logs/
+research/
+evidence/
+*.db
+*.db-wal
+*.db-shm
+*.db.gz
+*.sqlite*
+*.log
+*.pid
+*.lock
+*.bak
+*.tmp
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.DS_Store

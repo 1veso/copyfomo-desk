@@ -1,0 +1,1 @@
+{"_captured_at": 1793657038.5914528, "_status": 200, "_url": "https://api.rugcheck.xyz/v1/tokens/7DCPaKdsfdKxPLq9ahZyzQExrLJoKRZeQbWRnoh9pump/report/summary", "body": {"tokenProgram": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", "tokenType": "", "risks": [], "score": 1, "score_normalised": 1, "lpLockedPct": 100}}

@@ -1,0 +1,72 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Copyfomo Paper Desk</title>
+<style>
+body{font:13px system-ui,sans-serif;margin:0;background:#0f1115;color:#d8dde6}
+header{padding:12px 18px;background:#171a21;border-bottom:1px solid #262b36;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+h1{font-size:16px;margin:0} h2{font-size:13px;margin:16px 0 6px;color:#9fb0c8;text-transform:uppercase;letter-spacing:.05em}
+main{padding:6px 18px 40px} .b{padding:2px 8px;border-radius:10px;font-weight:600;font-size:11px}
+.ok{background:#16351f;color:#6fdc8c}.bad{background:#3a1717;color:#ff8080}.warn{background:#3a3016;color:#ffd166}.n{background:#232838;color:#aab}
+table{border-collapse:collapse;width:100%;margin-bottom:8px}td,th{padding:4px 6px;border-bottom:1px solid #222733;text-align:left;vertical-align:top}
+th{color:#8a96a8;font-weight:500}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px}
+.card{background:#151821;border:1px solid #232835;border-radius:8px;padding:10px 12px}code{color:#9cc3ff}
+button{background:#263049;color:#dfe7ff;border:1px solid #33405e;border-radius:6px;padding:5px 10px;cursor:pointer}
+pre{white-space:pre-wrap;font-size:11px;max-height:420px;overflow:auto;background:#0b0d11;padding:8px;border-radius:6px}
+a{color:#8fb8ff;cursor:pointer}
+</style></head><body>
+<header><h1>Copyfomo Trading Desk</h1><span class="b warn">PAPER ONLY</span><span id="live" class="b bad"></span>
+<span id="rv" class="b n"></span><span id="pause"></span><button onclick="post('pause')">Pause entries</button><button onclick="post('resume')">Resume entries</button><span id="ts" style="margin-left:auto;color:#778"></span></header>
+<main>
+<div class="grid"><div class="card"><h2>Components</h2><table id="comp"></table></div>
+<div class="card"><h2>Leader selection</h2><div id="sel"></div></div></div>
+<div class="card"><h2>Trial status</h2><div id="trial"></div></div>
+<h2>Per-wallet qualification &amp; evidence coverage</h2><table id="cov"></table>
+<h2>Strategies (rules-only baseline vs Grok-filtered) — starting paper balance $320 each</h2><div class="grid" id="metrics"></div>
+<p>Balances and P&amp;L above are lifetime paper-ledger values, including preserved EXPLORATORY_KOLSCAN_1D activity. They are not original-strategy measured-trial results. Original eligibility stays blocked until complete required evidence is available.</p><h2>Positions</h2><table id="pos"></table>
+<h2>Recent decisions</h2><table id="dec"></table>
+<h2>Leader candidates (last refresh)</h2><table id="cand"></table>
+<h2>Trace</h2><pre id="trace">click an event id</pre>
+<h2>Faults</h2><table id="faults"></table>
+</main>
+<script>
+const pc=x=>x==null?'UNKNOWN':f(x*100,0)+'%';
+const f=(x,d=2)=>x==null?'—':(+x).toFixed(d), t=s=>s?new Date(s*1000).toLocaleString('de-DE',{timeZone:'Europe/Berlin'}):'—', sh=s=>s?s.slice(0,6)+'…':'';
+const cls=s=>s=='OK'?'ok':(s&&s.startsWith('BLOCKED')||s=='ERROR'||s=='NONE'||s=='STALE')?'bad':'warn';
+async function post(p){await fetch('/api/'+p,{method:'POST'});load()}
+async function tr(id){const r=await fetch('/api/trace?event='+id);document.getElementById('trace').textContent=JSON.stringify(await r.json(),null,1)}
+function rows(id,head,data){document.getElementById(id).innerHTML='<tr>'+head.map(h=>'<th>'+h+'</th>').join('')+'</tr>'+data.join('')}
+function covrow(r){const h=r.history||{},l=r.live||{},w=r.history_window||{},cu=r.cursor||{};const rj=o=>Object.entries(o||{}).map(([k,v])=>k+' '+v).join(', ');
+ return `<tr><td>${r.label||''}</td><td><code>${sh(r.wallet)}</code></td><td><span class="b ${r.qualification=='QUALIFIED'?'ok':r.qualification=='REJECTED'?'bad':'warn'}">${r.qualification}</span></td>
+ <td>${w.pages??'—'} pg · ${w.sigs_paged??0} sigs · oldest ${t(w.oldest_covered)} · ${w.paging_complete?'complete':'incomplete'} (${w.stop_reason||'running'})</td>
+ <td>${h.fetched??0}/${h.decoded??0}/${h.verified_swaps??0}/${h.buys??0}/${h.sells??0} · ${h.decode_coverage_pct??0}%</td><td>${rj(h.rejected)}</td>
+ <td>${l.fetched??0}/${l.decoded??0}/${l.verified_swaps??0}/${l.buys??0}/${l.sells??0}</td><td>${cu.catchup_status||'—'} ${cu.last_error?'· err':''}</td></tr>`}
+async function load(){const s=await (await fetch('/api/state')).json();
+ live.textContent=s.live_execution; rv.textContent='rules '+s.rules_version; ts.textContent='updated '+t(s.now)+' (Europe/Berlin)';
+ pause.innerHTML=s.entries_paused?'<span class="b bad">ENTRIES PAUSED (exits running)</span>':'<span class="b ok">entries enabled</span>';
+ rows('comp',['component','status','detail','updated'],Object.entries(s.components).map(([k,v])=>`<tr><td>${k}</td><td><span class="b ${cls(v.status)}">${v.status}</span></td><td>${v.detail||''}</td><td>${t(v.updated_at)}</td></tr>`));
+ const se=s.selection; sel.innerHTML=se?`<div><b>${se.version}</b> <span class="b ${se.status=='OK'?'ok':'warn'}">${se.status}</span> <span class="b ${se.classification=='ORIGINAL'?'n':'warn'}">${se.classification}</span><br>
+ qualified ${se.leaders.length} · watch-only ${(se.watch||[]).length}<br>published ${t(se.published_at)} · expires ${t(se.expires_at)}</div><table>`+se.leaders.map(l=>`<tr><td>${l.label}</td><td><code>${l.wallet}</code></td><td>closed ${l.stats.closed_trades} · win ${f(l.stats.win_rate*100,0)}% · pnl $${f(l.stats.window_pnl_usd,0)} · top coin ${pc(l.stats.top_coin_share)}</td></tr>`).join('')+'</table>':'<span class="b bad">NO ACTIVE SELECTION — entries blocked</span><br>'+s.refreshes.map(r=>`${t(r.started_at)} ${r.status} ${r.error||''}`).join('<br>');
+ const tl=s.trial;trial.innerHTML=`original-strategy trial: <span class="b ${tl.original=='ACTIVE'?'ok':'bad'}">${tl.original}</span> ${tl.detail}<br>comparison: <b>${s.comparison.status}</b> (${s.comparison.common_minutes} common healthy min)<br><table>`+tl.windows.map(w=>`<tr><td>#${w.id} ${w.strategy}</td><td><span class="b ${w.kind=='FORWARD'?'ok':'warn'}">${w.kind}</span></td><td>${w.classification||''}${w.original_kind?' (was '+w.original_kind+')':''}</td><td>${w.rules_version}</td><td>${t(w.started_at)} → ${w.ended_at?t(w.ended_at):'open'}</td></tr>`).join('')+'</table>'+s.selections.map(x=>`<div style="color:#889">${x.version} ${x.status} ${x.classification||''} ${x.rules_version}</div>`).join('');
+ rows('cov',['label','wallet','qualification','7d history paging','history fetched/decoded/swaps/buys/sells · decode%','history rejected','live f/d/s/b/s','cursor'],s.coverage.map(covrow));
+ metrics.innerHTML=Object.values(s.metrics).map(m=>`<div class="card"><b>${m.strategy}</b><table>
+ <tr><td>equity</td><td>$${f(m.equity)}</td><td>net P&L</td><td>$${f(m.net_pnl_usd)}</td></tr>
+ <tr><td>cash</td><td>$${f(m.cash)}</td><td>reserved</td><td>$${f(m.reserved)}</td></tr>
+ <tr><td>open tickets</td><td>$${f(m.open_ticket)}</td><td>open mark</td><td>$${f(m.open_mark)}</td></tr>
+ <tr><td>valuation</td><td>${m.valuation_complete?'complete':'<span class="b bad">UNAVAILABLE '+m.unpriceable+'</span>'}</td><td>max DD</td><td>${f(m.max_drawdown_pct)}%</td></tr>
+ <tr><td>infra BLOCKED / model SKIP</td><td>${m.infra_blocked} / ${m.model_skips}</td><td></td><td></td></tr>
+ <tr><td>entries / decisions</td><td>${m.entries} / ${m.decisions}</td><td>decision p50/p95</td><td>${f(m.decision_ms_p50,0)} / ${f(m.decision_ms_p95,0)} ms</td></tr>
+ <tr><td>costs (prov.)</td><td colspan=3>venue $${f(m.costs.venue_fee_usd)} · network $${f(m.costs.network_fee_usd)} · adverse $${f(m.costs.adverse_embedded_usd)} (embedded in fills, not added) ${m.strategy=='grok'?'· grok $'+f(m.grok_cost_usd,4):''}</td></tr>
+ <tr><td>coverage</td><td colspan=3>${m.coverage_minutes_functional}/${m.coverage_minutes_total} min functional (${m.functional_days} d) · window: ${(m.windows.slice(-1)[0]||{}).kind||'—'}</td></tr>
+ <tr><td>rejections</td><td colspan=3>${Object.entries(m.rejections).slice(0,8).map(([k,v])=>k+' '+v).join(' · ')||'—'}</td></tr></table></div>`).join('');
+ rows('funnels',['lane','leader buys seen','orders opened','open pos','closed pos','rejections by reason'],Object.values(s.funnels||{}).map(fn=>`<tr><td><b>${fn.lane}</b></td><td>${fn.leader_buys_seen}</td><td>${fn.orders_opened}</td><td>${fn.positions_open}</td><td>${fn.positions_closed}</td><td>${Object.entries(fn.rejections_by_reason||{}).slice(0,8).map(([k,v])=>k+' '+v).join(' · ')||'—'}</td></tr>`));
+ const tl=s.test_lane||{}; const tm=tl.metrics||{};
+ document.getElementById('testlane').innerHTML=`<p>Status: <span class="b ${tl.active?'ok':'n'}">${tl.active?'ACTIVE':'STOPPED'}</span> · Progress: <b>${tl.closed_trades||0}/${tl.max_closed_trades||3}</b> closed trades · Cash: ${f(tm.cash)} · Equity: ${f(tm.equity)}</p><p>Wallets (watch-only, leader rules skipped, all token safety kept): ${(tl.wallets||[]).map(w=>w.label+' (<code>'+sh(w.wallet)+'</code>)').join(', ')||'none'}</p>`;
+ const hu=s.helius||{};
+ document.getElementById('heliusbox').innerHTML=`<p>Plan: ${hu.plan||'—'}</p><p>Today: <b>${(hu.credits_today||0).toLocaleString()}</b> / ${(hu.daily_limit||0).toLocaleString()} (${hu.daily_pct||0}%) · Proj/mo: <b>${(hu.projected_monthly_steady||0).toLocaleString()}</b> / ${(hu.monthly_limit||0).toLocaleString()} (${hu.projected_monthly_steady_pct||0}%)</p>${hu.warning?'<p style="color:#f87171"><b>'+hu.warning_message+'</b></p>':'<p style="color:#4ade80">Within credit budget</p>'}`;
+ const sc=s.scout||{};
+ document.getElementById('scoutbox').innerHTML=`<p>Last scan: ${sc.last_scan_at?t(sc.last_scan_at):'never'} · Status: ${sc.status||'—'} · Cadence: every <b>${sc.cadence_hours||6}h</b> · Scanned: <b>${sc.candidates_scanned||0}</b> · Cheap passed: <b>${sc.cheap_passed||0}</b> · Qualified: <b>${sc.qualified||0}</b></p><p>Rejected by reason: ${Object.entries(sc.rejected_by_reason||{}).slice(0,12).map(([k,v])=>k+' '+v).join(' · ')||'—'}</p>`;
+ rows('pos',['id','strat','token','leader','opened','ticket','mark','status','state'],s.positions.map(p=>`<tr><td>${p.id}</td><td>${p.strategy}</td><td>${p.symbol||sh(p.mint)}</td><td>${sh(p.leader_wallet)}</td><td>${t(p.opened_at)}</td><td>$${f(p.ticket_usd)}</td><td>$${f(p.last_mark_usd)}</td><td>${p.mark_status||''}</td><td>${p.state} ${p.close_reason||''}</td></tr>`));
+ rows('dec',['event','strat','side','leader','token','$','verdict','stage','reason','ms'],s.decisions.map(d=>`<tr><td><a onclick="tr(${d.event_id})">${d.event_id}</a></td><td>${d.strategy}</td><td>${d.side}</td><td>${sh(d.leader_wallet)}</td><td>${sh(d.mint)}</td><td>${f(d.usd_value,0)}</td><td><span class="b ${d.verdict=='ENTER'?'ok':'n'}">${d.verdict}</span></td><td>${d.stage}</td><td>${d.reason}</td><td>${f(d.event_to_decision_ms,0)}</td></tr>`));
+ rows('cand',['label','wallet','eligible','closed','win','pnl $','top coin','tx/day','cov h','reasons'],s.candidates.map(x=>`<tr><td>${x.label}</td><td><code>${sh(x.wallet)}</code></td><td>${x.eligible?'✔':'✘'}</td><td>${x.stats.closed_trades??''}</td><td>${f((x.stats.win_rate||0)*100,0)}%</td><td>${f(x.stats.window_pnl_usd,0)}</td><td>${pc(x.stats.top_coin_share)}</td><td>${x.stats.tx_per_day??''}</td><td>${x.stats.coverage_hours??''}</td><td>${x.reasons.join(', ')}</td></tr>`));
+ rows('faults',['time','component','sev','message'],s.faults.map(x=>`<tr><td>${t(x.ts)}</td><td>${x.component}</td><td>${x.severity}</td><td>${x.message}</td></tr>`));
+}
+load();setInterval(load,10000);
+</script></body></html>
